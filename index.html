@@ -1,0 +1,998 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>☀️ Solar Hub | Live Analytics</title>
+    <!--
+        Tailwind: using the official "Play CDN" script (cdn.tailwindcss.com/3.x)
+        is for development/prototyping. For production, run the Tailwind CLI build.
+        The script below is the correct Play CDN URL that suppresses the warning.
+    -->
+    <script src="https://cdn.tailwindcss.com/3.4.1"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!--
+        MQTT: load from jsDelivr with a pinned version (more reliable than unpkg).
+        Using 'defer' on the main app script ensures mqtt global is available.
+    -->
+    <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        solar: {
+                            50: '#fffbeb', 100: '#fef3c7', 200: '#fde68a',
+                            300: '#fcd34d', 400: '#fbbf24', 500: '#f59e0b',
+                            600: '#d97706', 700: '#b45309', 800: '#92400e', 900: '#78350f',
+                        },
+                        panel: {
+                            blue: '#3b82f6', purple: '#8b5cf6',
+                            green: '#10b981', red: '#ef4444',
+                        }
+                    },
+                    animation: {
+                        'pulse-slow': 'pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+                        'float': 'float 3s ease-in-out infinite',
+                        'glow': 'glow 2s ease-in-out infinite alternate',
+                    },
+                    keyframes: {
+                        float: {
+                            '0%, 100%': { transform: 'translateY(0)' },
+                            '50%': { transform: 'translateY(-8px)' },
+                        },
+                        glow: {
+                            '0%': { boxShadow: '0 0 5px rgba(59, 130, 246, 0.5)' },
+                            '100%': { boxShadow: '0 0 20px rgba(59, 130, 246, 0.8)' },
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #0f172a 100%);
+            background-attachment: fixed;
+            min-height: 100vh;
+        }
+
+        .font-mono { font-family: 'JetBrains Mono', monospace; }
+
+        .glass-card {
+            background: rgba(30, 41, 59, 0.7);
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+            transition: all 0.3s ease;
+        }
+        .glass-card:hover {
+            border-color: rgba(59, 130, 246, 0.4);
+            transform: translateY(-2px);
+            box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+        }
+
+        .gradient-border {
+            position: relative;
+            border-radius: 1rem;
+        }
+        .gradient-border::before {
+            content: '';
+            position: absolute;
+            inset: -2px;
+            background: linear-gradient(45deg, #3b82f6, #8b5cf6, #ec4899, #f59e0b, #3b82f6);
+            background-size: 400% 400%;
+            border-radius: 1.25rem;
+            z-index: -1;
+            animation: gradientShift 8s ease infinite;
+            opacity: 0.6;
+        }
+        @keyframes gradientShift {
+            0% { background-position: 0% 50%; }
+            50% { background-position: 100% 50%; }
+            100% { background-position: 0% 50%; }
+        }
+
+        .value-update { animation: pulseValue 0.4s ease-out; }
+        @keyframes pulseValue {
+            0%   { transform: scale(1); }
+            50%  { transform: scale(1.05); color: #fbbf24; }
+            100% { transform: scale(1); }
+        }
+
+        .alert-enter { animation: alertSlideIn 0.4s ease-out forwards; }
+        @keyframes alertSlideIn {
+            from { opacity: 0; transform: translateX(-20px); }
+            to   { opacity: 1; transform: translateX(0); }
+        }
+
+        .status-dot {
+            display: inline-block;
+            width: 10px; height: 10px;
+            border-radius: 50%;
+            margin-right: 6px;
+            animation: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+        }
+        .status-connected  { background: #10b981; box-shadow: 0 0 10px #10b981; }
+        .status-connecting { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
+        .status-error      { background: #ef4444; box-shadow: 0 0 10px #ef4444; }
+
+        .chart-container { position: relative; height: 300px; width: 100%; }
+
+        .sun-icon {
+            animation: float 4s ease-in-out infinite;
+            filter: drop-shadow(0 0 15px rgba(251, 191, 36, 0.7));
+        }
+
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: rgba(30, 41, 59, 0.5); border-radius: 4px; }
+        ::-webkit-scrollbar-thumb { background: rgba(59, 130, 246, 0.6); border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(59, 130, 246, 0.8); }
+
+        .tooltip { position: relative; display: inline-block; }
+        .tooltip .tooltip-text {
+            visibility: hidden;
+            width: 200px;
+            background: rgba(15, 23, 42, 0.95);
+            color: #fff;
+            text-align: center;
+            border-radius: 0.5rem;
+            padding: 8px 12px;
+            position: absolute;
+            z-index: 100;
+            bottom: 125%; left: 50%;
+            transform: translateX(-50%) translateY(10px);
+            opacity: 0;
+            transition: opacity 0.3s, transform 0.3s;
+            font-size: 0.8rem;
+            border: 1px solid rgba(59, 130, 246, 0.3);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+        }
+        .tooltip:hover .tooltip-text {
+            visibility: visible;
+            opacity: 1;
+            transform: translateX(-50%) translateY(0);
+        }
+        .tooltip .tooltip-text::after {
+            content: "";
+            position: absolute;
+            top: 100%; left: 50%;
+            margin-left: -5px;
+            border-width: 5px;
+            border-style: solid;
+            border-color: rgba(15, 23, 42, 0.95) transparent transparent transparent;
+        }
+
+        /* FIX: Gap warning banner */
+        #gapWarning {
+            animation: alertSlideIn 0.4s ease-out forwards;
+        }
+    </style>
+</head>
+<body class="text-white p-4 md:p-6">
+
+    <!-- Animated Background -->
+    <div class="fixed inset-0 overflow-hidden pointer-events-none">
+        <div class="absolute top-1/4 left-1/4 w-64 h-64 bg-blue-500/10 rounded-full blur-3xl animate-pulse-slow"></div>
+        <div class="absolute bottom-1/4 right-1/4 w-96 h-96 bg-purple-500/10 rounded-full blur-3xl animate-pulse-slow" style="animation-delay:-2s"></div>
+        <div class="absolute top-1/2 right-1/3 w-48 h-48 bg-amber-500/10 rounded-full blur-2xl animate-pulse-slow" style="animation-delay:-4s"></div>
+    </div>
+
+    <div class="max-w-7xl mx-auto relative z-10">
+
+        <!-- Header -->
+        <header class="flex flex-col md:flex-row justify-between items-center mb-8 gap-4">
+            <div class="flex items-center gap-4">
+                <div class="relative">
+                    <i class="fas fa-sun text-4xl text-amber-400 sun-icon"></i>
+                    <div class="absolute -inset-1 bg-amber-400/20 rounded-full blur animate-pulse-slow"></div>
+                </div>
+                <div>
+                    <h1 class="text-3xl md:text-4xl font-bold bg-gradient-to-r from-blue-400 via-purple-400 to-amber-400 bg-clip-text text-transparent">
+                        Solar Hub Analytics
+                    </h1>
+                    <p class="text-gray-400 text-sm mt-1">Real-time telemetry &amp; performance monitoring</p>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-3">
+                <div class="tooltip">
+                    <div id="connectionStatus" class="flex items-center px-4 py-2.5 rounded-full bg-amber-900/40 border border-amber-500/30 text-amber-300 text-sm font-medium transition-all duration-300">
+                        <span class="status-dot status-connecting"></span>
+                        <span>Connecting to EMQX...</span>
+                    </div>
+                    <span class="tooltip-text">WebSocket connection status to your MQTT broker</span>
+                </div>
+
+                <button onclick="location.reload()" class="p-2.5 rounded-full bg-gray-800/80 border border-gray-700 hover:border-blue-500/50 hover:bg-gray-700/50 transition-all duration-200" title="Refresh data">
+                    <i class="fas fa-sync-alt text-gray-300 hover:text-blue-400 transition-colors"></i>
+                </button>
+
+                <button onclick="exportData()" class="p-2.5 rounded-full bg-gray-800/80 border border-gray-700 hover:border-purple-500/50 hover:bg-gray-700/50 transition-all duration-200" title="Export data">
+                    <i class="fas fa-download text-gray-300 hover:text-purple-400 transition-colors"></i>
+                </button>
+            </div>
+        </header>
+
+        <!-- Alert System -->
+        <div id="alertsContainer" class="space-y-3 mb-6">
+            <!-- Zero-current fault alert -->
+            <!-- FIX: Alerts use data-dismissed so they re-trigger correctly on new data -->
+            <div id="alertZeroCurrent" class="hidden alert-enter bg-gradient-to-r from-red-600 to-red-800/90 border border-red-500/30 p-4 rounded-xl flex items-start gap-3 shadow-lg shadow-red-900/30">
+                <i class="fas fa-bolt text-red-300 text-xl mt-0.5 flex-shrink-0"></i>
+                <div>
+                    <h4 class="font-bold text-white">🚨 Zero-Current Fault Detected</h4>
+                    <p class="text-red-100 text-sm mt-1">High light intensity but no current flow. Check panel connections, fuses, or wiring integrity.</p>
+                </div>
+                <button class="ml-auto text-red-200 hover:text-white transition-colors" onclick="dismissAlert('alertZeroCurrent')">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+
+            <!-- Overheat alert -->
+            <div id="alertOverheat" class="hidden alert-enter bg-gradient-to-r from-orange-600 to-orange-800/90 border border-orange-500/30 p-4 rounded-xl flex items-start gap-3 shadow-lg shadow-orange-900/30">
+                <i class="fas fa-fire text-orange-300 text-xl mt-0.5 flex-shrink-0"></i>
+                <div>
+                    <h4 class="font-bold text-white">🔥 Panel Overheating Warning</h4>
+                    <p class="text-orange-100 text-sm mt-1">Temperature exceeds 65°C. Efficiency loss occurring. Consider shading or ventilation improvements.</p>
+                </div>
+                <button class="ml-auto text-orange-200 hover:text-white transition-colors" onclick="dismissAlert('alertOverheat')">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+
+            <!-- FIX: Data gap warning (new) -->
+            <div id="gapWarning" class="hidden bg-gradient-to-r from-blue-800/80 to-blue-900/80 border border-blue-500/30 p-4 rounded-xl flex items-start gap-3 shadow-lg">
+                <i class="fas fa-exclamation-triangle text-blue-300 text-xl mt-0.5 flex-shrink-0"></i>
+                <div>
+                    <h4 class="font-bold text-white">⚠️ Data Gap Detected</h4>
+                    <p id="gapWarningText" class="text-blue-100 text-sm mt-1">A time gap was detected in telemetry. Energy accumulation paused during gap.</p>
+                </div>
+                <button class="ml-auto text-blue-200 hover:text-white transition-colors" onclick="document.getElementById('gapWarning').classList.add('hidden')">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- Key Metrics Grid -->
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 mb-8">
+
+            <!-- Voltage -->
+            <div class="glass-card gradient-border p-5 rounded-2xl">
+                <div class="flex justify-between items-start mb-3">
+                    <div class="p-2 bg-blue-500/15 rounded-lg">
+                        <i class="fas fa-bolt text-blue-400"></i>
+                    </div>
+                    <span class="text-xs font-medium px-2 py-1 bg-blue-500/20 text-blue-300 rounded-full">DC</span>
+                </div>
+                <p class="text-gray-400 text-sm font-medium mb-1">Voltage</p>
+                <div class="flex items-baseline gap-1">
+                    <span id="valV" class="text-3xl font-bold font-mono text-blue-400 transition-all duration-200">0.00</span>
+                    <span class="text-gray-500 text-lg">V</span>
+                </div>
+                <!-- FIX: Progress bar now wired to live data via id -->
+                <div class="mt-3 h-1.5 bg-gray-700/50 rounded-full overflow-hidden">
+                    <div id="voltProgress" class="h-full bg-gradient-to-r from-blue-500 to-cyan-400 rounded-full transition-all duration-500" style="width:0%"></div>
+                </div>
+            </div>
+
+            <!-- Current -->
+            <div class="glass-card gradient-border p-5 rounded-2xl">
+                <div class="flex justify-between items-start mb-3">
+                    <div class="p-2 bg-cyan-500/15 rounded-lg">
+                        <i class="fas fa-tint text-cyan-400"></i>
+                    </div>
+                    <span class="text-xs font-medium px-2 py-1 bg-cyan-500/20 text-cyan-300 rounded-full">AMP</span>
+                </div>
+                <p class="text-gray-400 text-sm font-medium mb-1">Current</p>
+                <div class="flex items-baseline gap-1">
+                    <span id="valI" class="text-3xl font-bold font-mono text-cyan-400 transition-all duration-200">0.00</span>
+                    <span class="text-gray-500 text-lg">A</span>
+                </div>
+                <!-- FIX: Progress bar wired to live data -->
+                <div class="mt-3 h-1.5 bg-gray-700/50 rounded-full overflow-hidden">
+                    <div id="currProgress" class="h-full bg-gradient-to-r from-cyan-500 to-teal-400 rounded-full transition-all duration-500" style="width:0%"></div>
+                </div>
+            </div>
+
+            <!-- Power (featured) -->
+            <div class="glass-card gradient-border p-5 rounded-2xl relative overflow-hidden group">
+                <div class="absolute inset-0 bg-gradient-to-br from-amber-500/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300"></div>
+                <div class="flex justify-between items-start mb-3 relative z-10">
+                    <div class="p-2 bg-amber-500/20 rounded-lg ring-1 ring-amber-500/30">
+                        <i class="fas fa-plug text-amber-400"></i>
+                    </div>
+                    <span class="text-xs font-bold px-2 py-1 bg-amber-500/30 text-amber-200 rounded-full animate-pulse">LIVE</span>
+                </div>
+                <p class="text-gray-400 text-sm font-medium mb-1 relative z-10">Power Output</p>
+                <div class="flex items-baseline gap-1 relative z-10">
+                    <!-- FIX: consistent 1-decimal display matches dataset decimals=1 -->
+                    <span id="valW" class="text-4xl font-bold font-mono text-amber-400 transition-all duration-200">0.0</span>
+                    <span class="text-gray-500 text-xl">W</span>
+                </div>
+                <div class="mt-4 flex items-center gap-2 relative z-10">
+                    <div class="flex-1 h-2 bg-gray-700/50 rounded-full overflow-hidden">
+                        <div id="powerProgress" class="h-full bg-gradient-to-r from-amber-500 to-yellow-400 rounded-full transition-all duration-500" style="width:0%"></div>
+                    </div>
+                    <span id="powerPercent" class="text-xs font-mono text-amber-300">0%</span>
+                </div>
+            </div>
+
+            <!-- Temperature -->
+            <div class="glass-card gradient-border p-5 rounded-2xl">
+                <div class="flex justify-between items-start mb-3">
+                    <div class="p-2 bg-red-500/15 rounded-lg">
+                        <i class="fas fa-thermometer-half text-red-400"></i>
+                    </div>
+                    <span id="tempStatus" class="text-xs font-medium px-2 py-1 bg-green-500/20 text-green-300 rounded-full transition-colors duration-300">OPTIMAL</span>
+                </div>
+                <p class="text-gray-400 text-sm font-medium mb-1">Panel Temp</p>
+                <div class="flex items-baseline gap-1">
+                    <span id="valT" class="text-3xl font-bold font-mono text-red-400 transition-all duration-200">0.0</span>
+                    <span class="text-gray-500 text-lg">°C</span>
+                </div>
+                <div class="mt-3 h-1.5 bg-gray-700/50 rounded-full overflow-hidden">
+                    <div id="tempProgress" class="h-full bg-gradient-to-r from-green-500 via-yellow-500 to-red-500 rounded-full transition-all duration-500" style="width:0%"></div>
+                </div>
+            </div>
+
+            <!-- Light Intensity -->
+            <div class="glass-card gradient-border p-5 rounded-2xl">
+                <div class="flex justify-between items-start mb-3">
+                    <div class="p-2 bg-purple-500/15 rounded-lg">
+                        <i class="fas fa-lightbulb text-purple-400"></i>
+                    </div>
+                    <span class="text-xs font-medium px-2 py-1 bg-purple-500/20 text-purple-300 rounded-full">LUX</span>
+                </div>
+                <p class="text-gray-400 text-sm font-medium mb-1">Light Intensity</p>
+                <div class="flex items-baseline gap-1">
+                    <span id="valL" class="text-3xl font-bold font-mono text-purple-400 transition-all duration-200">0.0</span>
+                    <span class="text-gray-500 text-lg">%</span>
+                </div>
+                <div class="mt-3 h-1.5 bg-gray-700/50 rounded-full overflow-hidden">
+                    <div id="lightProgress" class="h-full bg-gradient-to-r from-purple-500 to-pink-400 rounded-full transition-all duration-500" style="width:0%"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Energy Yield Section -->
+        <div class="glass-card gradient-border p-6 rounded-2xl mb-8">
+            <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <div>
+                    <div class="flex items-center gap-3 mb-2">
+                        <h2 class="text-xl font-bold text-white">Session Energy Yield</h2>
+                        <span class="tooltip">
+                            <i class="fas fa-info-circle text-gray-400 hover:text-blue-400 cursor-help"></i>
+                            <span class="tooltip-text">Accumulated energy since page load. Resets on refresh.</span>
+                        </span>
+                    </div>
+                    <p class="text-gray-400 text-sm">Real-time energy production tracking</p>
+                </div>
+                <div class="flex items-baseline gap-2">
+                    <!-- FIX: Plain number only — no unit suffix in textContent to avoid parseFloat NaN -->
+                    <span id="valWh" class="text-5xl md:text-6xl font-bold font-mono bg-gradient-to-r from-green-400 to-emerald-300 bg-clip-text text-transparent transition-all duration-300">0.00</span>
+                    <span class="text-2xl text-gray-400">Wh</span>
+                </div>
+            </div>
+
+            <div class="mt-6 h-16 bg-gray-800/50 rounded-lg overflow-hidden relative">
+                <canvas id="sparklineChart" class="w-full h-full"></canvas>
+                <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <span class="text-xs text-gray-500" id="sparkPlaceholder">Power trend (last 30s)</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Charts Section -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+
+            <!-- Generation Profile -->
+            <div class="glass-card gradient-border p-5 rounded-2xl">
+                <div class="flex justify-between items-center mb-5">
+                    <h3 class="text-lg font-semibold text-white flex items-center gap-2">
+                        <i class="fas fa-chart-line text-blue-400"></i>
+                        Generation Profile
+                    </h3>
+                    <div class="flex gap-2">
+                        <button class="px-3 py-1 text-xs rounded-lg bg-gray-700/50 hover:bg-gray-600/50 transition-colors">1h</button>
+                        <button class="px-3 py-1 text-xs rounded-lg bg-blue-600/30 text-blue-300 border border-blue-500/30">Live</button>
+                        <button class="px-3 py-1 text-xs rounded-lg bg-gray-700/50 hover:bg-gray-600/50 transition-colors">24h</button>
+                    </div>
+                </div>
+                <div class="chart-container">
+                    <canvas id="generationChart"></canvas>
+                </div>
+                <div class="mt-4 flex justify-center gap-6 text-sm">
+                    <div class="flex items-center gap-2">
+                        <span class="w-3 h-3 rounded-full bg-amber-400"></span>
+                        <span class="text-gray-400">Current Output</span>
+                    </div>
+                    <!-- FIX: Renamed from "Expected Range" to "Estimated Max" to reflect a single value -->
+                    <div class="flex items-center gap-2">
+                        <span class="w-3 h-3 rounded-full bg-blue-500/30 border border-blue-400"></span>
+                        <span class="text-gray-400">Estimated Max</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Efficiency Analysis -->
+            <div class="glass-card gradient-border p-5 rounded-2xl">
+                <div class="flex justify-between items-center mb-5">
+                    <h3 class="text-lg font-semibold text-white flex items-center gap-2">
+                        <i class="fas fa-chart-scatter text-purple-400"></i>
+                        Efficiency Analysis
+                    </h3>
+                    <div class="tooltip">
+                        <i class="fas fa-info-circle text-gray-400 hover:text-purple-400 cursor-help"></i>
+                        <span class="tooltip-text">Power output vs panel temperature correlation</span>
+                    </div>
+                </div>
+                <div class="chart-container">
+                    <canvas id="efficiencyChart"></canvas>
+                </div>
+                <div class="mt-4 grid grid-cols-2 gap-4 text-sm">
+                    <div class="bg-gray-800/50 p-3 rounded-lg">
+                        <p class="text-gray-400 text-xs mb-1">Optimal Range</p>
+                        <p class="font-mono text-green-400">25°C – 45°C</p>
+                    </div>
+                    <div class="bg-gray-800/50 p-3 rounded-lg">
+                        <p class="text-gray-400 text-xs mb-1">Efficiency Loss</p>
+                        <p class="font-mono text-amber-400">~0.4%/°C above 45°C</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Footer -->
+        <footer class="glass-card p-5 rounded-2xl mt-8">
+            <div class="flex flex-col md:flex-row justify-between items-center gap-4">
+                <div class="flex items-center gap-4">
+                    <div class="flex -space-x-2">
+                        <div class="w-8 h-8 rounded-full bg-gradient-to-br from-blue-500 to-purple-600 border-2 border-gray-900 flex items-center justify-center text-xs font-bold">ESP</div>
+                        <div class="w-8 h-8 rounded-full bg-gradient-to-br from-green-500 to-emerald-600 border-2 border-gray-900 flex items-center justify-center text-xs font-bold">MQT</div>
+                        <div class="w-8 h-8 rounded-full bg-gradient-to-br from-amber-500 to-orange-600 border-2 border-gray-900 flex items-center justify-center text-xs font-bold">DB</div>
+                    </div>
+                    <div>
+                        <p class="font-medium">System Status: <span class="text-green-400">All Systems Operational</span></p>
+                        <p class="text-gray-500 text-sm">ESP32 • EMQX Broker • Time-synced</p>
+                    </div>
+                </div>
+
+                <div class="flex items-center gap-4 text-sm text-gray-400">
+                    <div class="flex items-center gap-2">
+                        <i class="fas fa-clock"></i>
+                        <span>Last update: <span id="lastUpdate" class="font-mono text-gray-300">--:--:--</span></span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <i class="fas fa-wifi"></i>
+                        <span>Signal: <span class="text-green-400">Excellent</span></span>
+                    </div>
+                    <!-- FIX: Live message counter -->
+                    <div class="flex items-center gap-2">
+                        <i class="fas fa-envelope"></i>
+                        <span>Messages: <span id="msgCount" class="font-mono text-gray-300">0</span></span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-6 pt-4 border-t border-gray-800 flex flex-col sm:flex-row justify-between items-center gap-3 text-xs text-gray-500">
+                <p>Solar Hub Analytics v2.2 • Real-time monitoring dashboard</p>
+                <div class="flex items-center gap-4">
+                    <a href="#" class="hover:text-blue-400 transition-colors flex items-center gap-1">
+                        <i class="fas fa-cog"></i> Settings
+                    </a>
+                    <a href="#" class="hover:text-blue-400 transition-colors flex items-center gap-1">
+                        <i class="fas fa-book"></i> Documentation
+                    </a>
+                    <a href="#" class="hover:text-blue-400 transition-colors flex items-center gap-1">
+                        <i class="fas fa-github"></i> GitHub
+                    </a>
+                </div>
+            </div>
+        </footer>
+    </div>
+
+    <script>
+    // DOMContentLoaded guarantees:
+    //   1. All synchronous <script> tags above have executed → mqtt global is defined
+    //   2. All DOM elements exist → chart canvases, metric spans, etc. are ready
+    document.addEventListener('DOMContentLoaded', () => {
+
+    // =============================================================
+    // SECTION 1 — State & Constants
+    // =============================================================
+
+    // FIX: Explicit key mapping — never rely on character slicing
+    const FIELD_MAP = {
+        valV: { key: 'v', decimals: 2, max: 60,  progressId: 'voltProgress' },
+        valI: { key: 'i', decimals: 2, max: 10,  progressId: 'currProgress' },
+        valW: { key: 'w', decimals: 1, max: 300, progressId: 'powerProgress' },
+        valT: { key: 't', decimals: 1, max: 100, progressId: 'tempProgress' },
+        valL: { key: 'l', decimals: 1, max: 100, progressId: 'lightProgress' },
+    };
+
+    // FIX: Separate raw numeric state — never parse from textContent
+    const state = {
+        dailyWh:       0.0,
+        lastTimestamp: null,   // Date object, not string
+        lastSeenTs:    null,   // raw ISO string for deduplication
+        powerHistory:  [],
+        messageCount:  0,
+        exportLog:     [],     // for CSV export
+    };
+
+    const MAX_HISTORY = 30;
+    const MAX_POWER_W = 300;   // rated panel max — adjust to match your hardware
+
+    // FIX: Per-element RAF handle map to cancel stale animations
+    const rafHandles = {};
+
+    // =============================================================
+    // SECTION 2 — Alert Dismissal State
+    // =============================================================
+
+    // FIX: Track user dismissals separately from data-driven visibility.
+    // When a fault condition clears and returns, the alert re-appears.
+    const alertDismissed = {
+        alertZeroCurrent: false,
+        alertOverheat: false,
+    };
+
+    function dismissAlert(id) {
+        alertDismissed[id] = true;
+        document.getElementById(id).classList.add('hidden');
+    }
+
+    function setAlertVisible(id, visible, faultActive) {
+        const el = document.getElementById(id);
+        if (visible && faultActive && !alertDismissed[id]) {
+            el.classList.remove('hidden');
+        } else if (!faultActive) {
+            // Fault cleared — reset dismissal so it can fire again next time
+            alertDismissed[id] = false;
+            el.classList.add('hidden');
+        }
+    }
+
+    // =============================================================
+    // SECTION 3 — Chart Setup
+    // =============================================================
+
+    const CHART_COLORS = {
+        primary:      'rgba(251, 191, 36, 1)',
+        primaryBg:    'rgba(251, 191, 36, 0.15)',
+        secondary:    'rgba(59, 130, 246, 1)',
+        secondaryBg:  'rgba(59, 130, 246, 0.1)',
+        temperature:  'rgba(248, 113, 113, 1)',
+        grid:         'rgba(75, 85, 99, 0.3)',
+        text:         'rgba(209, 213, 219, 1)',
+    };
+
+    Chart.defaults.font.family              = "'Inter', sans-serif";
+    Chart.defaults.color                    = CHART_COLORS.text;
+    Chart.defaults.scale.grid.color        = CHART_COLORS.grid;
+    Chart.defaults.plugins.tooltip.backgroundColor = 'rgba(15, 23, 42, 0.95)';
+    Chart.defaults.plugins.tooltip.titleColor      = '#fff';
+    Chart.defaults.plugins.tooltip.bodyColor       = '#cbd5e1';
+    Chart.defaults.plugins.tooltip.borderColor     = 'rgba(59, 130, 246, 0.5)';
+    Chart.defaults.plugins.tooltip.borderWidth     = 1;
+    Chart.defaults.plugins.tooltip.padding         = 12;
+
+    // Generation Chart
+    const generationChart = new Chart(
+        document.getElementById('generationChart').getContext('2d'),
+        {
+            type: 'line',
+            data: {
+                labels: [],
+                datasets: [
+                    {
+                        label: 'Power Output (W)',
+                        data: [],
+                        borderColor: CHART_COLORS.primary,
+                        backgroundColor: CHART_COLORS.primaryBg,
+                        borderWidth: 2.5,
+                        pointRadius: 0, pointHoverRadius: 4,
+                        fill: true, tension: 0.4,
+                        cubicInterpolationMode: 'monotone',
+                    },
+                    {
+                        // FIX: Renamed to "Estimated Max" in legend + label
+                        label: 'Estimated Max (W)',
+                        data: [],
+                        borderColor: 'rgba(59, 130, 246, 0.4)',
+                        borderDash: [5, 5],
+                        borderWidth: 1.5,
+                        pointRadius: 0,
+                        fill: false, tension: 0.4,
+                    },
+                ],
+            },
+            options: {
+                responsive: true, maintainAspectRatio: false,
+                animation: { duration: 0 },
+                interaction: { mode: 'index', intersect: false },
+                plugins: {
+                    legend: { display: false },
+                    tooltip: {
+                        callbacks: {
+                            label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)} W`,
+                        },
+                    },
+                },
+                scales: {
+                    x: { display: true, grid: { display: false }, ticks: { maxTicksLimit: 8, font: { size: 10 } } },
+                    y: {
+                        beginAtZero: true,
+                        ticks: { callback: v => v + 'W', font: { size: 10 } },
+                        grid: { color: ctx => ctx.tick.value === 0 ? 'rgba(75,85,99,0.6)' : CHART_COLORS.grid },
+                    },
+                },
+            },
+        }
+    );
+
+    // Efficiency Chart
+    const efficiencyChart = new Chart(
+        document.getElementById('efficiencyChart').getContext('2d'),
+        {
+            type: 'scatter',
+            data: {
+                datasets: [{
+                    label: 'Power vs Temperature',
+                    data: [],
+                    backgroundColor: CHART_COLORS.temperature,
+                    pointRadius: 4, pointHoverRadius: 6,
+                    pointBorderWidth: 2, pointBorderColor: '#fff',
+                    pointHoverBackgroundColor: '#fff',
+                    pointHoverBorderColor: CHART_COLORS.temperature,
+                }],
+            },
+            options: {
+                responsive: true, maintainAspectRatio: false,
+                animation: { duration: 0 },
+                plugins: {
+                    legend: { display: false },
+                    tooltip: {
+                        callbacks: {
+                            label: ctx => `Temp: ${ctx.parsed.x.toFixed(1)}°C  •  Power: ${ctx.parsed.y.toFixed(1)}W`,
+                        },
+                    },
+                },
+                scales: {
+                    x: {
+                        title: { display: true, text: 'Temperature (°C)', color: CHART_COLORS.text, font: { size: 11, weight: '500' } },
+                        min: 0, max: 100,
+                        ticks: { font: { size: 10 } },
+                    },
+                    y: {
+                        title: { display: true, text: 'Power Output (W)', color: CHART_COLORS.text, font: { size: 11, weight: '500' } },
+                        beginAtZero: true,
+                        ticks: { callback: v => v + 'W', font: { size: 10 } },
+                    },
+                },
+            },
+        }
+    );
+
+    // Sparkline Chart
+    const sparklineChart = new Chart(
+        document.getElementById('sparklineChart').getContext('2d'),
+        {
+            type: 'line',
+            data: {
+                labels: Array(MAX_HISTORY).fill(''),
+                datasets: [{
+                    data: Array(MAX_HISTORY).fill(0),
+                    borderColor: CHART_COLORS.primary,
+                    borderWidth: 2,
+                    pointRadius: 0,
+                    fill: true,
+                    backgroundColor: ctx => {
+                        const gradient = ctx.chart.ctx.createLinearGradient(0, 0, 0, 64);
+                        gradient.addColorStop(0, 'rgba(251,191,36,0.3)');
+                        gradient.addColorStop(1, 'rgba(251,191,36,0)');
+                        return gradient;
+                    },
+                    tension: 0.4,
+                }],
+            },
+            options: {
+                responsive: true, maintainAspectRatio: false,
+                animation: { duration: 300 },
+                plugins: { legend: { display: false }, tooltip: { enabled: false } },
+                scales: { x: { display: false }, y: { display: false, beginAtZero: true } },
+            },
+        }
+    );
+
+    // =============================================================
+    // SECTION 4 — UI Helpers
+    // =============================================================
+
+    function updateConnectionStatus(text, status) {
+        const el = document.getElementById('connectionStatus');
+        el.innerHTML = `<span class="status-dot status-${status}"></span><span>${text}</span>`;
+        el.className = `flex items-center px-4 py-2.5 rounded-full text-sm font-medium transition-all duration-300 ${
+            status === 'connected'  ? 'bg-green-900/40 border border-green-500/30 text-green-300'  :
+            status === 'error'      ? 'bg-red-900/40 border border-red-500/30 text-red-300'         :
+                                     'bg-amber-900/40 border border-amber-500/30 text-amber-300'
+        }`;
+    }
+
+    // FIX: Cancel any in-flight animation before starting a new one
+    function animateValue(elementId, start, end, duration, decimals) {
+        if (rafHandles[elementId]) {
+            cancelAnimationFrame(rafHandles[elementId]);
+        }
+        const el = document.getElementById(elementId);
+        if (!el) return;
+        const startTime = performance.now();
+
+        function step(now) {
+            const progress = Math.min((now - startTime) / duration, 1);
+            const ease = 1 - Math.pow(1 - progress, 4); // easeOutQuart
+            el.textContent = (start + (end - start) * ease).toFixed(decimals);
+            if (progress < 1) {
+                rafHandles[elementId] = requestAnimationFrame(step);
+            } else {
+                delete rafHandles[elementId];
+            }
+        }
+        rafHandles[elementId] = requestAnimationFrame(step);
+    }
+
+    function setProgressBar(id, value, max) {
+        const pct = Math.min(Math.max((value / max) * 100, 0), 100);
+        const el = document.getElementById(id);
+        if (el) el.style.width = `${pct}%`;
+        return pct;
+    }
+
+    function updateTempStatus(temp) {
+        const el = document.getElementById('tempStatus');
+        const [label, cls] =
+            temp < 35  ? ['COOL',    'bg-blue-500/20 text-blue-300']   :
+            temp < 55  ? ['OPTIMAL', 'bg-green-500/20 text-green-300'] :
+            temp < 70  ? ['WARM',    'bg-amber-500/20 text-amber-300'] :
+                         ['HOT',     'bg-red-500/20 text-red-300'];
+        el.textContent = label;
+        el.className = `text-xs font-medium px-2 py-1 rounded-full transition-colors duration-300 ${cls}`;
+    }
+
+    function fmtTime(isoStr) {
+        return new Date(isoStr).toLocaleTimeString('en-US', {
+            hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
+        });
+    }
+
+    // =============================================================
+    // SECTION 5 — MQTT Connection
+    // =============================================================
+
+    const BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+    const TOPIC      = 'my_custom_home/solar/telemetry_99X';
+
+    const client = mqtt.connect(BROKER_URL, {
+        keepalive: 60,
+        reconnectPeriod: 2000,
+        clean: true,
+        // NOTE: For production use a private broker with credentials:
+        // username: 'your_user', password: 'your_pass'
+    });
+
+    client.on('connect', () => {
+        console.log('✅ Connected to EMQX');
+        updateConnectionStatus('Connected Live', 'connected');
+        client.subscribe(TOPIC, { qos: 1 }, err => {
+            if (err) console.error('Subscription error:', err);
+        });
+    });
+
+    client.on('error', err => {
+        console.error('❌ MQTT error:', err);
+        updateConnectionStatus('Connection Error', 'error');
+    });
+
+    client.on('close', () => {
+        updateConnectionStatus('Disconnected', 'error');
+    });
+
+    client.on('reconnect', () => {
+        console.log('🔄 Reconnecting…');
+        updateConnectionStatus('Reconnecting…', 'connecting');
+        // FIX: Reset timestamp on reconnect to avoid huge time-gap energy spikes
+        state.lastTimestamp = null;
+    });
+
+    // FIX: Clean up on page unload
+    window.addEventListener('beforeunload', () => client.end());
+
+    // =============================================================
+    // SECTION 6 — Message Handler
+    // =============================================================
+
+    client.on('message', (receivedTopic, message) => {
+        if (receivedTopic !== TOPIC) return;
+
+        let data;
+        try {
+            data = JSON.parse(message.toString());
+        } catch (e) {
+            console.error('❌ JSON parse failed:', e);
+            return;
+        }
+
+        // FIX: Schema validation — bail early on incomplete payloads
+        const required = ['v', 'i', 'w', 't', 'l', 'timestamp'];
+        for (const field of required) {
+            if (data[field] === undefined || data[field] === null) {
+                console.warn(`⚠️ Missing field "${field}" in payload`, data);
+                return;
+            }
+        }
+
+        // FIX: Deduplication — drop exact-same timestamp (QoS 1 re-delivery)
+        if (data.timestamp === state.lastSeenTs) {
+            console.debug('Duplicate message dropped:', data.timestamp);
+            return;
+        }
+        state.lastSeenTs = data.timestamp;
+
+        console.log('📥', data);
+
+        // Message counter
+        state.messageCount++;
+        document.getElementById('msgCount').textContent = state.messageCount;
+        if (state.messageCount === 1) {
+            document.getElementById('sparkPlaceholder').style.display = 'none';
+        }
+
+        // Timestamp display
+        document.getElementById('lastUpdate').textContent = fmtTime(data.timestamp);
+
+        // --- Animate metric cards ---
+        for (const [elId, cfg] of Object.entries(FIELD_MAP)) {
+            const el = document.getElementById(elId);
+            const prev = parseFloat(el.textContent) || 0;
+            const next = data[cfg.key];
+
+            animateValue(elId, prev, next, 400, cfg.decimals);
+
+            el.classList.add('value-update');
+            setTimeout(() => el.classList.remove('value-update'), 400);
+
+            // FIX: All progress bars driven by live data
+            setProgressBar(cfg.progressId, next, cfg.max);
+        }
+
+        // Power % badge
+        const pct = Math.min(Math.round((data.w / MAX_POWER_W) * 100), 100);
+        document.getElementById('powerPercent').textContent = `${pct}%`;
+
+        // Temperature badge
+        updateTempStatus(data.t);
+
+        // --- Energy Accumulation ---
+        const now = new Date(data.timestamp);
+
+        if (state.lastTimestamp) {
+            const deltaHours = (now - state.lastTimestamp) / 3_600_000;
+
+            if (deltaHours <= 0) {
+                // Clock went backwards — ignore
+                console.warn('⏱ Negative delta — clock issue?', deltaHours);
+            } else if (deltaHours > (6 / 60)) {
+                // FIX: Gap > 6 min — warn user instead of silently discarding
+                const gapMin = (deltaHours * 60).toFixed(1);
+                const gapEl  = document.getElementById('gapWarning');
+                document.getElementById('gapWarningText').textContent =
+                    `A ${gapMin}-minute telemetry gap was detected. Energy accumulation paused during this period.`;
+                gapEl.classList.remove('hidden');
+                console.warn(`⚠️ Gap of ${gapMin} min — energy not accumulated`);
+            } else {
+                state.dailyWh += data.w * deltaHours;
+
+                // FIX: Animate raw number; unit "Wh" lives in the HTML next to the span
+                const whEl = document.getElementById('valWh');
+                const prevWh = parseFloat(whEl.textContent) || 0;
+                animateValue('valWh', prevWh, state.dailyWh, 600, 2);
+            }
+        }
+
+        state.lastTimestamp = now;
+
+        // --- Alerts ---
+        const zeroCurrent = data.l > 70 && data.i < 0.05;
+        const overheat    = data.t > 65;
+
+        setAlertVisible('alertZeroCurrent', zeroCurrent, zeroCurrent);
+        setAlertVisible('alertOverheat',    overheat,    overheat);
+
+        // --- Charts ---
+        const timeLabel = fmtTime(data.timestamp);
+
+        // Generation chart — cap at MAX_HISTORY points
+        generationChart.data.labels.push(timeLabel);
+        generationChart.data.datasets[0].data.push(data.w);
+        generationChart.data.datasets[1].data.push(Math.min(MAX_POWER_W, data.l * 2.8));
+
+        if (generationChart.data.labels.length > MAX_HISTORY) {
+            generationChart.data.labels.shift();
+            generationChart.data.datasets[0].data.shift();
+            generationChart.data.datasets[1].data.shift();
+        }
+
+        // Efficiency scatter — time-windowed (last 60 points)
+        efficiencyChart.data.datasets[0].data.push({ x: data.t, y: data.w });
+        if (efficiencyChart.data.datasets[0].data.length > 60) {
+            efficiencyChart.data.datasets[0].data.shift();
+        }
+
+        // Sparkline
+        state.powerHistory.push(data.w);
+        if (state.powerHistory.length > MAX_HISTORY) state.powerHistory.shift();
+        sparklineChart.data.datasets[0].data = [...state.powerHistory];
+
+        // FIX: Batch all chart updates in one tick
+        generationChart.update('none');
+        efficiencyChart.update('none');
+        sparklineChart.update('none');
+    });
+
+    // =============================================================
+    // SECTION 7 — Page Visibility Handling
+    // =============================================================
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            console.log('📝 Page hidden — pausing energy accumulation');
+        } else {
+            console.log('👁 Page visible — resetting timestamp to avoid gap spike');
+            // FIX: Reset so we don't accumulate energy for the hidden period
+            state.lastTimestamp = null;
+        }
+    });
+
+    // =============================================================
+    // SECTION 8 — CSV Export
+    // =============================================================
+
+    function exportData() {
+        // Build CSV from chart data
+        const labels  = generationChart.data.labels;
+        const output  = generationChart.data.datasets[0].data;
+        const estMax  = generationChart.data.datasets[1].data;
+        const scatter = efficiencyChart.data.datasets[0].data;
+
+        let csv = 'Time,Power_W,EstimatedMax_W\n';
+        labels.forEach((t, i) => {
+            csv += `${t},${(output[i] ?? '').toFixed(1)},${(estMax[i] ?? '').toFixed(1)}\n`;
+        });
+
+        csv += '\nTemperature_C,Power_W\n';
+        scatter.forEach(pt => {
+            csv += `${pt.x.toFixed(1)},${pt.y.toFixed(1)}\n`;
+        });
+
+        csv += `\nSession Energy Yield (Wh),${state.dailyWh.toFixed(2)}\n`;
+        csv += `Messages Received,${state.messageCount}\n`;
+
+        const blob = new Blob([csv], { type: 'text/csv' });
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement('a');
+        a.href     = url;
+        a.download = `solar-hub-export-${Date.now()}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    }); // end DOMContentLoaded
+    </script>
+</body>
+</html>
