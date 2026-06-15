@@ -17,7 +17,7 @@
 #define INA228_POWER 0x08
 
 // Receiver MAC Address (Replace with your Inside Hub's actual MAC address)
-uint8_t broadcastAddress[] = {0x24, 0xDC, 0xC3, 0xAA, 0xBB, 0xCC};
+uint8_t broadcastAddress[] = {44:B1:76:15:2F:10};
 
 // Data Structure matching the Hub
 typedef struct struct_message {
